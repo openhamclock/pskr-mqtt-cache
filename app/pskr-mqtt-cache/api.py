@@ -24,6 +24,7 @@ Endpoints:
 
 import re
 import time
+import inspect
 import logging
 import threading
 from collections import OrderedDict
@@ -80,11 +81,18 @@ def _spots_cache_put(key: tuple, body: str, max_entries: int) -> None:
 
 GRID_RE = re.compile(r'^[A-Ra-r]{2}[0-9]{2}([A-Xa-x]{2})?$')
 
+_fastapi_kwargs = (
+    {"telemetry": {"logs": False, "tracing": False, "metrics": False}}
+    if "telemetry" in inspect.signature(FastAPI.__init__).parameters
+    else {}
+)
+
 app = FastAPI(
     title="pskr-mqtt-cache",
     description="PSKReporter MQTT spot cache — serves HamClock-compatible spot queries from a local SQLite database.",
     version="1.0.0",
     license_info={"name": "AGPLv3", "url": "https://www.gnu.org/licenses/agpl-3.0.html"},
+    **_fastapi_kwargs,
 )
 
 
