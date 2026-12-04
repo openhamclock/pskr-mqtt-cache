@@ -109,12 +109,20 @@ def main():
     # file. Scaling the API horizontally requires splitting ingest into its own
     # process first — do that before reaching for workers > 1.
     log.info("Starting API on %s:%d", cfg.api.host, cfg.api.port)
+
+    class _Suppress200Filter(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            args = record.args
+            return not (isinstance(args, tuple) and len(args) >= 5 and args[4] == 200)
+
+    logging.getLogger("uvicorn.access").addFilter(_Suppress200Filter())
+
     uvicorn.run(
         api.app,
         host=cfg.api.host,
         port=cfg.api.port,
         log_level=cfg.logging.level.lower(),
-        access_log=False,   # Suppress per-request logs — too noisy at scale
+        access_log=True,
         timeout_keep_alive=65,
     )
 
