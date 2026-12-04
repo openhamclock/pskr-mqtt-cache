@@ -114,7 +114,7 @@ def main():
         host=cfg.api.host,
         port=cfg.api.port,
         log_level=cfg.logging.level.lower(),
-        access_log=False,   # Suppress per-request logs — too noisy at scale
+        access_log=True,
         timeout_keep_alive=65,
     )
 
