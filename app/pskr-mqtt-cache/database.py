@@ -35,6 +35,10 @@ from .config import DatabaseConfig
 
 log = logging.getLogger(__name__)
 
+# Escalate PASSIVE -> TRUNCATE when WAL exceeds ~100 MB (at 4 KB/page) so a
+# pinned reader cannot let the WAL snowball to hundreds of thousands of pages.
+_WAL_ESCALATE_PAGES = 25000
+
 
 
 
@@ -117,13 +121,12 @@ class SpotDatabase:
 
         try:
             yield db
-        except Exception:
+        finally:
+            # Always end any read snapshot before returning to the LIFO pool.
             try:
                 db.rollback()
             except Exception:
                 pass
-            raise
-        finally:
             self._read_pool.put(db)
 
     @contextmanager
@@ -271,22 +274,28 @@ class SpotDatabase:
 
     def checkpoint(self) -> int:
         """
-        Run a PASSIVE WAL checkpoint. Safe to call frequently and from
-        multiple call sites — PASSIVE never blocks the MQTT writer, it
-        just moves whatever WAL frames it currently can.
-
-        Calling this often (e.g. every 60s) instead of only after a
-        15-minute prune cycle keeps the WAL small continuously, instead
-        of letting it accumulate for the full interval and then having
-        to move a large backlog in a single pass.
+        Run a PASSIVE WAL checkpoint, escalating to TRUNCATE if the WAL grows
+        past _WAL_ESCALATE_PAGES (~100 MB) because overlapping readers prevented
+        PASSIVE from resetting it.
         """
         try:
             with self._write_conn() as db:
                 res = db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-                if res and res[2] > 0:  # res[2] is the number of pages checkpointed
-                    log.info("Checkpointed %d pages from WAL to main database.", res[2])
-                    return res[2]
-                return 0
+                if not res:
+                    return 0
+                busy, wal_pages, checkpointed = res[0], res[1], res[2]
+                if wal_pages > 0 or checkpointed > 0 or busy:
+                    log.info("Checkpointed WAL (PASSIVE): busy=%d log=%d checkpointed=%d",
+                             busy, wal_pages, checkpointed)
+                if wal_pages > _WAL_ESCALATE_PAGES:
+                    log.warning("WAL size (%d pages) exceeded %d; escalating to TRUNCATE checkpoint.",
+                                wal_pages, _WAL_ESCALATE_PAGES)
+                    res = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    if res:
+                        busy, wal_pages, checkpointed = res[0], res[1], res[2]
+                        log.info("Checkpointed WAL (TRUNCATE): busy=%d log=%d checkpointed=%d",
+                                 busy, wal_pages, checkpointed)
+                return checkpointed
         except Exception as exc:
             log.error("Checkpoint error: %s", exc)
             return 0
@@ -363,10 +372,18 @@ class SpotDatabase:
 
         sql += " ORDER BY t DESC"
 
+        t0 = time.monotonic()
         try:
             with self._read_conn() as db:
                 cur = db.execute(sql, params)
-                return cur.fetchall()
+                rows = cur.fetchall()
+            elapsed = time.monotonic() - t0
+            if elapsed > 1.0:
+                log.warning(
+                    "Slow query (%.2fs, %d rows): bygrid=%s ofgrid=%s bycall=%s ofcall=%s maxage=%d",
+                    elapsed, len(rows), bygrid, ofgrid, bycall, ofcall, maxage,
+                )
+            return rows
         except Exception as exc:
             log.error("Query error: %s", exc)
             return []
