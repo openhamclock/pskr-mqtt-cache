@@ -56,6 +56,8 @@ _CACHE_TTL_SEC   = 5 # Cache for 5 seconds
 # at or below that costs nothing in freshness.
 _spots_cache: "OrderedDict[tuple, tuple[float, str]]" = OrderedDict()
 _spots_cache_lock = threading.Lock()
+# When a query fails, serve a cached answer up to this old rather than "no spots".
+_STALE_MAX_SEC = 300
 
 
 def _spots_cache_get(key: tuple, ttl: int) -> str | None:
@@ -66,8 +68,7 @@ def _spots_cache_get(key: tuple, ttl: int) -> str | None:
             return None
         ts, body = hit
         if now - ts > ttl:
-            del _spots_cache[key]
-            return None
+            return None   # keep it: it's the fallback if the next query fails
         _spots_cache.move_to_end(key)   # LRU touch
         return body
 
@@ -191,6 +192,12 @@ def get_spots(
         ofcall=ofcall,
         maxage=maxage,
     )
+    if rows is None:
+        # An empty 200 here would be cached and tell every HamClock "no spots" for the whole TTL.
+        stale = _spots_cache_get(cache_key, _STALE_MAX_SEC)
+        if stale is not None:
+            return PlainTextResponse(stale)
+        raise HTTPException(status_code=503, detail="Spot database busy")
 
     # Optimization: Use positional indexing instead of column names.
     # sqlite3.Row access by name is slow in tight loops.

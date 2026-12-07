@@ -17,14 +17,15 @@ mqtt:
 database:
   path: /data/spots.db
   max_age_hours: 24
-  prune_interval_minutes: 10
+  # Short, so each prune's deletes are a small WAL burst (a 10-min prune left ~65k frames).
+  prune_interval_minutes: 3
   # WAL mode is always enabled for concurrent read/write performance
   cache_size_mb: 64
   # incremental_vacuum() is disk-I/O heavy. At worldwide spot volume,
   # running it on every prune cycle causes a periodic CPU/IRQ spike
   # every prune_interval_minutes. Only vacuum every Nth prune instead —
   # raise this if you still see periodic spikes on the host graph.
-  vacuum_every_n_prunes: 4
+  vacuum_every_n_prunes: 20   # x 3 min = hourly
   # Checkpoint the WAL on this short, fixed cadence (seconds), separate
   # from prune_interval_minutes. Without this, WAL can accumulate for
   # the whole prune interval and then has to be flushed all at once —

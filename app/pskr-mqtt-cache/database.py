@@ -38,6 +38,10 @@ log = logging.getLogger(__name__)
 # Escalate PASSIVE -> TRUNCATE when WAL exceeds ~100 MB (at 4 KB/page) so a
 # pinned reader cannot let the WAL snowball to hundreds of thousands of pages.
 _WAL_ESCALATE_PAGES = 25000
+# TRUNCATE holds the write lock while it waits for readers, stalling ingest: cap the wait,
+# and after a timeout don't try again for a while.
+_TRUNCATE_TIMEOUT_MS = 10000
+_ESCALATE_COOLDOWN_SEC = 300
 
 
 
@@ -50,6 +54,10 @@ class SpotDatabase:
         self.cache_size_kb = cfg.cache_size_mb * 1024
         self.mmap_size_bytes = cfg.mmap_size_mb * 1024 * 1024
         self.read_pool_size = max(1, cfg.read_pool_size)
+        self._escalate_blocked_until = 0.0   # guarded by _write_lock
+        self._inflight: dict = {}            # read conn -> (start, label), for checkpoint logs
+        self._inflight_lock = threading.Lock()
+        self._last_slow_log = 0.0
 
         # Ensure parent directory exists
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
@@ -111,23 +119,44 @@ class SpotDatabase:
         return db
 
     @contextmanager
-    def _read_conn(self):
+    def _read_conn(self, label: str = "read"):
         """Borrow a connection from the bounded read pool with a timeout, always return it."""
+        t_wait = time.monotonic()
         try:
             db = self._read_pool.get(timeout=5.0)
         except queue.Empty:
             log.error("Read pool connection timeout (5.0s)")
             raise RuntimeError("Database read pool busy — connection request timed out")
 
+        t_start = time.monotonic()
+        with self._inflight_lock:
+            self._inflight[db] = (t_start, label)
         try:
             yield db
         finally:
+            with self._inflight_lock:
+                del self._inflight[db]
             # Always end any read snapshot before returning to the LIFO pool.
             try:
                 db.rollback()
             except Exception:
                 pass
             self._read_pool.put(db)
+            waited, held = t_start - t_wait, time.monotonic() - t_start
+            # At most one line per 10s: a snowball can produce hundreds of slow reads a minute.
+            if (waited > 1.0 or held > 1.0) and t_start - self._last_slow_log > 10:
+                self._last_slow_log = t_start
+                log.warning("Slow read (%s): waited %.2fs for a pool connection, held it %.2fs",
+                            label, waited, held)
+
+    def _reader_snapshot(self) -> str:
+        """Reads in flight right now, for checkpoint log lines."""
+        with self._inflight_lock:
+            reads = list(self._inflight.values())
+        if not reads:
+            return "reads_in_flight=0"
+        start, label = min(reads)
+        return f"reads_in_flight={len(reads)} oldest_read={time.monotonic() - start:.1f}s ({label})"
 
     @contextmanager
     def _write_conn(self):
@@ -169,9 +198,11 @@ class SpotDatabase:
         # Enable incremental auto_vacuum so freed pages can be reclaimed
         # without a full VACUUM. Doesn't seem to take before table creation
         # but with a manual VACUUM it will take.
-        db.execute("PRAGMA auto_vacuum = INCREMENTAL")
-        db.execute("VACUUM")
-        db.commit()
+        # Only once: a full VACUUM of a large database delays API startup by minutes.
+        if db.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:  # 2 = INCREMENTAL
+            db.execute("PRAGMA auto_vacuum = INCREMENTAL")
+            db.execute("VACUUM")
+            db.commit()
 
     def insert_spot(self, spot: dict) -> bool:
         """
@@ -276,25 +307,37 @@ class SpotDatabase:
         """
         Run a PASSIVE WAL checkpoint, escalating to TRUNCATE if the WAL grows
         past _WAL_ESCALATE_PAGES (~100 MB) because overlapping readers prevented
-        PASSIVE from resetting it.
+        PASSIVE from resetting it. TRUNCATE's wait is capped; after it times
+        out, escalation pauses for _ESCALATE_COOLDOWN_SEC.
         """
         try:
             with self._write_conn() as db:
+                readers = self._reader_snapshot()
+                t0 = time.monotonic()
                 res = db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
                 if not res:
                     return 0
                 busy, wal_pages, checkpointed = res[0], res[1], res[2]
                 if wal_pages > 0 or checkpointed > 0 or busy:
-                    log.info("Checkpointed WAL (PASSIVE): busy=%d log=%d checkpointed=%d",
-                             busy, wal_pages, checkpointed)
-                if wal_pages > _WAL_ESCALATE_PAGES:
+                    log.info("Checkpointed WAL (PASSIVE): busy=%d log=%d checkpointed=%d took=%.2fs %s",
+                             busy, wal_pages, checkpointed, time.monotonic() - t0, readers)
+                if wal_pages > _WAL_ESCALATE_PAGES and time.monotonic() >= self._escalate_blocked_until:
                     log.warning("WAL size (%d pages) exceeded %d; escalating to TRUNCATE checkpoint.",
                                 wal_pages, _WAL_ESCALATE_PAGES)
-                    res = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    prev_timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
+                    db.execute(f"PRAGMA busy_timeout={_TRUNCATE_TIMEOUT_MS}")
+                    t0 = time.monotonic()
+                    try:
+                        res = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    finally:
+                        db.execute(f"PRAGMA busy_timeout={prev_timeout}")
                     if res:
                         busy, wal_pages, checkpointed = res[0], res[1], res[2]
-                        log.info("Checkpointed WAL (TRUNCATE): busy=%d log=%d checkpointed=%d",
-                                 busy, wal_pages, checkpointed)
+                        log.info("Checkpointed WAL (TRUNCATE): busy=%d log=%d checkpointed=%d took=%.2fs %s",
+                                 busy, wal_pages, checkpointed, time.monotonic() - t0, readers)
+                        if busy:
+                            self._escalate_blocked_until = time.monotonic() + _ESCALATE_COOLDOWN_SEC
+                            log.warning("TRUNCATE timed out; not escalating again for %ds", _ESCALATE_COOLDOWN_SEC)
                 return checkpointed
         except Exception as exc:
             log.error("Checkpoint error: %s", exc)
@@ -343,7 +386,8 @@ class SpotDatabase:
         bycall  — receiver callsign exact match (r_call = ?)
         maxage  — seconds back from now
 
-        Returns list of tuples: (t, s_grid, s_call, r_grid, r_call, mode, freq, snr)
+        Returns list of tuples: (t, s_grid, s_call, r_grid, r_call, mode, freq, snr),
+        or None if the query failed (not the same as "no spots").
         """
         cutoff = int(time.time()) - maxage
 
@@ -372,21 +416,14 @@ class SpotDatabase:
 
         sql += " ORDER BY t DESC"
 
-        t0 = time.monotonic()
+        label = f"spots bygrid={bygrid} ofgrid={ofgrid} bycall={bycall} ofcall={ofcall} maxage={maxage}"
         try:
-            with self._read_conn() as db:
+            with self._read_conn(label) as db:
                 cur = db.execute(sql, params)
-                rows = cur.fetchall()
-            elapsed = time.monotonic() - t0
-            if elapsed > 1.0:
-                log.warning(
-                    "Slow query (%.2fs, %d rows): bygrid=%s ofgrid=%s bycall=%s ofcall=%s maxage=%d",
-                    elapsed, len(rows), bygrid, ofgrid, bycall, ofcall, maxage,
-                )
-            return rows
+                return cur.fetchall()
         except Exception as exc:
             log.error("Query error: %s", exc)
-            return []
+            return None
 
     def incremental_vacuum(self, pages: int = 0) -> None:
         """Reclaim up to `pages` freed pages from the database file.
@@ -430,7 +467,7 @@ class SpotDatabase:
 
     def count(self) -> int:
         try:
-            with self._read_conn() as db:
+            with self._read_conn("status count") as db:
                 return db.execute("SELECT COUNT(*) FROM spots").fetchone()[0]
         except Exception:
             return 0
@@ -438,7 +475,7 @@ class SpotDatabase:
     def oldest_newest(self) -> tuple[int | None, int | None]:
         """Return (oldest_t, newest_t) for status reporting."""
         try:
-            with self._read_conn() as db:
+            with self._read_conn("status min/max") as db:
                 row = db.execute("SELECT MIN(t), MAX(t) FROM spots").fetchone()
                 return (row[0], row[1]) if row else (None, None)
         except Exception:
