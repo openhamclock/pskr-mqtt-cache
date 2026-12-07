@@ -40,6 +40,43 @@ class WalTest(unittest.TestCase):
             db.checkpoint()
         self.assertEqual(os.path.getsize(path + "-wal"), 0)
 
+    def test_grid_queries_match_prefix_and_use_4char_index(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = database.SpotDatabase(replace(DatabaseConfig(), path=os.path.join(d, "s.db"),
+                                               read_pool_size=1))
+            db.insert_batch([{"t": int(time.time()), "sl": "EM10", "rl": g, "sc": f"K{i}", "rc": "W1AW", "f": 1}
+                             for i, g in enumerate(("FN20ab", "FN20cd", "FN21ab"))])
+            self.assertEqual(len(db.query_spots(bygrid="FN20")), 2)
+            self.assertEqual(len(db.query_spots(bygrid="fn20ab")), 1)
+            self.assertEqual(len(db.query_spots(ofgrid="EM10")), 3)
+            plan = " ".join(r[3] for r in db._write_db.execute(
+                "EXPLAIN QUERY PLAN SELECT t FROM spots WHERE t >= 0 AND substr(r_grid,1,4) = 'FN20' ORDER BY t DESC"))
+            self.assertIn("idx_r_grid4_t", plan)
+            self.assertNotIn("TEMP B-TREE", plan)   # index order serves ORDER BY t DESC
+
+    def test_legacy_db_without_grid4_index_is_recreated(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "s.db")
+            legacy = sqlite3.connect(path)
+            legacy.execute("CREATE TABLE spots (t INTEGER, s_grid TEXT, s_call TEXT, r_grid TEXT, r_call TEXT, mode TEXT, freq INTEGER, snr INTEGER)")
+            legacy.execute("CREATE INDEX idx_r_grid_t ON spots(r_grid, t)")
+            legacy.execute("INSERT INTO spots VALUES (1, 'EM10', 'K1', 'FN20', 'W1AW', 'FT8', 1, 0)")
+            legacy.commit()
+            legacy.close()
+
+            db = database.SpotDatabase(replace(DatabaseConfig(), path=path, read_pool_size=1))
+            self.assertEqual(db.count(), 0)
+            idxs = {r[0] for r in db._write_db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+            self.assertIn("idx_r_grid4_t", idxs)
+            self.assertNotIn("idx_r_grid_t", idxs)
+
+            # Reopening a DB that already has idx_r_grid4_t preserves its data.
+            db.insert_batch([{"t": int(time.time()), "sl": "EM10", "rl": "FN20", "sc": "K1", "rc": "W1AW", "f": 1}])
+            db._write_db.close()
+            db2 = database.SpotDatabase(replace(DatabaseConfig(), path=path, read_pool_size=1))
+            self.assertEqual(db2.count(), 1)
+
     def test_failed_query_serves_last_good_answer_then_503(self):
         class Down:
             def query_spots(self, **kw):

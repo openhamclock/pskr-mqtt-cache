@@ -62,6 +62,9 @@ class SpotDatabase:
         # Ensure parent directory exists
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
 
+        # Drop pre-grid4 DBs cleanly before connecting so startup never stalls rebuilding indexes.
+        self._reset_legacy_db_if_needed()
+
         # ── Single dedicated writer ───────────────────────────────────────────
         # All INSERT/DELETE/checkpoint/vacuum traffic serializes through this
         # one connection. SQLite only permits one writer at a time anyway, so
@@ -81,6 +84,25 @@ class SpotDatabase:
         log.info("Database initialized: %s (read_pool=%d, mmap=%dMB, cache=%dMB)",
                  self.path, self.read_pool_size,
                  self.mmap_size_bytes // (1024 * 1024), self.cache_size_kb // 1024)
+
+    def _reset_legacy_db_if_needed(self) -> None:
+        """Delete pre-grid4 DB files before connecting so _init_schema recreates them cleanly."""
+        if self.path == ":memory:" or not Path(self.path).exists():
+            return
+        check = sqlite3.connect(self.path, timeout=30)
+        try:
+            has_spots = check.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='spots'"
+            ).fetchone()
+            has_grid4 = check.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_r_grid4_t'"
+            ).fetchone()
+        finally:
+            check.close()
+        if has_spots and not has_grid4:
+            log.warning("Legacy DB schema detected (missing idx_r_grid4_t); removing %s* to rebuild cleanly.", self.path)
+            for suffix in ("", "-wal", "-shm"):
+                Path(f"{self.path}{suffix}").unlink(missing_ok=True)
 
     def _connect(self) -> sqlite3.Connection:
         """Create a new SQLite connection with optimal settings."""
@@ -186,8 +208,10 @@ class SpotDatabase:
 
         # Composite indexes: filter by grid/call AND time in a single pass.
         # These are significantly more efficient for the HamClock query pattern.
-        db.execute("CREATE INDEX IF NOT EXISTS idx_r_grid_t ON spots(r_grid, t)")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_s_grid_t ON spots(s_grid, t)")
+        # Equality on the 4-char grid lets t narrow the scan; a LIKE prefix is a range and can't.
+        # On an existing large database, build these live before deploying: here they block API startup.
+        db.execute("CREATE INDEX IF NOT EXISTS idx_r_grid4_t ON spots(substr(r_grid,1,4), t)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_s_grid4_t ON spots(substr(s_grid,1,4), t)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_r_call_t ON spots(r_call, t)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_s_call_t ON spots(s_call, t)")
 
@@ -380,8 +404,8 @@ class SpotDatabase:
         """
         Query spots by grid prefix, callsign, and maxage.
 
-        ofgrid  — sender grid prefix (s_grid LIKE 'XX00%')
-        bygrid  — receiver grid prefix (r_grid LIKE 'XX00%')
+        ofgrid  — sender grid prefix (4 or 6 chars)
+        bygrid  — receiver grid prefix (4 or 6 chars)
         ofcall  — sender callsign exact match (s_call = ?)
         bycall  — receiver callsign exact match (r_call = ?)
         maxage  — seconds back from now
@@ -399,12 +423,18 @@ class SpotDatabase:
         params = [cutoff]
 
         if ofgrid:
-            sql += " AND s_grid LIKE ?"
-            params.append(ofgrid.upper() + "%")
+            sql += " AND substr(s_grid,1,4) = ?"
+            params.append(ofgrid[:4].upper())
+            if len(ofgrid) > 4:
+                sql += " AND s_grid LIKE ?"
+                params.append(ofgrid.upper() + "%")
 
         if bygrid:
-            sql += " AND r_grid LIKE ?"
-            params.append(bygrid.upper() + "%")
+            sql += " AND substr(r_grid,1,4) = ?"
+            params.append(bygrid[:4].upper())
+            if len(bygrid) > 4:
+                sql += " AND r_grid LIKE ?"
+                params.append(bygrid.upper() + "%")
 
         if ofcall:
             sql += " AND s_call = ?"
