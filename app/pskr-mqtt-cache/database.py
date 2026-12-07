@@ -476,7 +476,7 @@ class SpotDatabase:
         """Return (oldest_t, newest_t) for status reporting."""
         try:
             with self._read_conn("status min/max") as db:
-                row = db.execute("SELECT MIN(t), MAX(t) FROM spots").fetchone()
+                row = db.execute("SELECT (SELECT MIN(t) FROM spots), (SELECT MAX(t) FROM spots)").fetchone()
                 return (row[0], row[1]) if row else (None, None)
         except Exception:
             return None, None
