@@ -35,6 +35,14 @@ from .config import DatabaseConfig
 
 log = logging.getLogger(__name__)
 
+# Escalate PASSIVE -> TRUNCATE when WAL exceeds ~100 MB (at 4 KB/page) so a
+# pinned reader cannot let the WAL snowball to hundreds of thousands of pages.
+_WAL_ESCALATE_PAGES = 25000
+# TRUNCATE holds the write lock while it waits for readers, stalling ingest: cap the wait,
+# and after a timeout don't try again for a while.
+_TRUNCATE_TIMEOUT_MS = 10000
+_ESCALATE_COOLDOWN_SEC = 300
+
 
 
 
@@ -46,9 +54,16 @@ class SpotDatabase:
         self.cache_size_kb = cfg.cache_size_mb * 1024
         self.mmap_size_bytes = cfg.mmap_size_mb * 1024 * 1024
         self.read_pool_size = max(1, cfg.read_pool_size)
+        self._escalate_blocked_until = 0.0   # guarded by _write_lock
+        self._inflight: dict = {}            # read conn -> (start, label), for checkpoint logs
+        self._inflight_lock = threading.Lock()
+        self._last_slow_log = 0.0
 
         # Ensure parent directory exists
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+
+        # Drop pre-grid4 DBs cleanly before connecting so startup never stalls rebuilding indexes.
+        self._reset_legacy_db_if_needed()
 
         # ── Single dedicated writer ───────────────────────────────────────────
         # All INSERT/DELETE/checkpoint/vacuum traffic serializes through this
@@ -69,6 +84,25 @@ class SpotDatabase:
         log.info("Database initialized: %s (read_pool=%d, mmap=%dMB, cache=%dMB)",
                  self.path, self.read_pool_size,
                  self.mmap_size_bytes // (1024 * 1024), self.cache_size_kb // 1024)
+
+    def _reset_legacy_db_if_needed(self) -> None:
+        """Delete pre-grid4 DB files before connecting so _init_schema recreates them cleanly."""
+        if self.path == ":memory:" or not Path(self.path).exists():
+            return
+        check = sqlite3.connect(self.path, timeout=30)
+        try:
+            has_spots = check.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='spots'"
+            ).fetchone()
+            has_grid4 = check.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_r_grid4_t'"
+            ).fetchone()
+        finally:
+            check.close()
+        if has_spots and not has_grid4:
+            log.warning("Legacy DB schema detected (missing idx_r_grid4_t); removing %s* to rebuild cleanly.", self.path)
+            for suffix in ("", "-wal", "-shm"):
+                Path(f"{self.path}{suffix}").unlink(missing_ok=True)
 
     def _connect(self) -> sqlite3.Connection:
         """Create a new SQLite connection with optimal settings."""
@@ -107,24 +141,44 @@ class SpotDatabase:
         return db
 
     @contextmanager
-    def _read_conn(self):
+    def _read_conn(self, label: str = "read"):
         """Borrow a connection from the bounded read pool with a timeout, always return it."""
+        t_wait = time.monotonic()
         try:
             db = self._read_pool.get(timeout=5.0)
         except queue.Empty:
             log.error("Read pool connection timeout (5.0s)")
             raise RuntimeError("Database read pool busy — connection request timed out")
 
+        t_start = time.monotonic()
+        with self._inflight_lock:
+            self._inflight[db] = (t_start, label)
         try:
             yield db
-        except Exception:
+        finally:
+            with self._inflight_lock:
+                del self._inflight[db]
+            # Always end any read snapshot before returning to the LIFO pool.
             try:
                 db.rollback()
             except Exception:
                 pass
-            raise
-        finally:
             self._read_pool.put(db)
+            waited, held = t_start - t_wait, time.monotonic() - t_start
+            # At most one line per 10s: a snowball can produce hundreds of slow reads a minute.
+            if (waited > 1.0 or held > 1.0) and t_start - self._last_slow_log > 10:
+                self._last_slow_log = t_start
+                log.warning("Slow read (%s): waited %.2fs for a pool connection, held it %.2fs",
+                            label, waited, held)
+
+    def _reader_snapshot(self) -> str:
+        """Reads in flight right now, for checkpoint log lines."""
+        with self._inflight_lock:
+            reads = list(self._inflight.values())
+        if not reads:
+            return "reads_in_flight=0"
+        start, label = min(reads)
+        return f"reads_in_flight={len(reads)} oldest_read={time.monotonic() - start:.1f}s ({label})"
 
     @contextmanager
     def _write_conn(self):
@@ -154,8 +208,10 @@ class SpotDatabase:
 
         # Composite indexes: filter by grid/call AND time in a single pass.
         # These are significantly more efficient for the HamClock query pattern.
-        db.execute("CREATE INDEX IF NOT EXISTS idx_r_grid_t ON spots(r_grid, t)")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_s_grid_t ON spots(s_grid, t)")
+        # Equality on the 4-char grid lets t narrow the scan; a LIKE prefix is a range and can't.
+        # On an existing large database, build these live before deploying: here they block API startup.
+        db.execute("CREATE INDEX IF NOT EXISTS idx_r_grid4_t ON spots(substr(r_grid,1,4), t)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_s_grid4_t ON spots(substr(s_grid,1,4), t)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_r_call_t ON spots(r_call, t)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_s_call_t ON spots(s_call, t)")
 
@@ -166,9 +222,11 @@ class SpotDatabase:
         # Enable incremental auto_vacuum so freed pages can be reclaimed
         # without a full VACUUM. Doesn't seem to take before table creation
         # but with a manual VACUUM it will take.
-        db.execute("PRAGMA auto_vacuum = INCREMENTAL")
-        db.execute("VACUUM")
-        db.commit()
+        # Only once: a full VACUUM of a large database delays API startup by minutes.
+        if db.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:  # 2 = INCREMENTAL
+            db.execute("PRAGMA auto_vacuum = INCREMENTAL")
+            db.execute("VACUUM")
+            db.commit()
 
     def insert_spot(self, spot: dict) -> bool:
         """
@@ -271,22 +329,40 @@ class SpotDatabase:
 
     def checkpoint(self) -> int:
         """
-        Run a PASSIVE WAL checkpoint. Safe to call frequently and from
-        multiple call sites — PASSIVE never blocks the MQTT writer, it
-        just moves whatever WAL frames it currently can.
-
-        Calling this often (e.g. every 60s) instead of only after a
-        15-minute prune cycle keeps the WAL small continuously, instead
-        of letting it accumulate for the full interval and then having
-        to move a large backlog in a single pass.
+        Run a PASSIVE WAL checkpoint, escalating to TRUNCATE if the WAL grows
+        past _WAL_ESCALATE_PAGES (~100 MB) because overlapping readers prevented
+        PASSIVE from resetting it. TRUNCATE's wait is capped; after it times
+        out, escalation pauses for _ESCALATE_COOLDOWN_SEC.
         """
         try:
             with self._write_conn() as db:
+                readers = self._reader_snapshot()
+                t0 = time.monotonic()
                 res = db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-                if res and res[2] > 0:  # res[2] is the number of pages checkpointed
-                    log.info("Checkpointed %d pages from WAL to main database.", res[2])
-                    return res[2]
-                return 0
+                if not res:
+                    return 0
+                busy, wal_pages, checkpointed = res[0], res[1], res[2]
+                if wal_pages > 0 or checkpointed > 0 or busy:
+                    log.info("Checkpointed WAL (PASSIVE): busy=%d log=%d checkpointed=%d took=%.2fs %s",
+                             busy, wal_pages, checkpointed, time.monotonic() - t0, readers)
+                if wal_pages > _WAL_ESCALATE_PAGES and time.monotonic() >= self._escalate_blocked_until:
+                    log.warning("WAL size (%d pages) exceeded %d; escalating to TRUNCATE checkpoint.",
+                                wal_pages, _WAL_ESCALATE_PAGES)
+                    prev_timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
+                    db.execute(f"PRAGMA busy_timeout={_TRUNCATE_TIMEOUT_MS}")
+                    t0 = time.monotonic()
+                    try:
+                        res = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    finally:
+                        db.execute(f"PRAGMA busy_timeout={prev_timeout}")
+                    if res:
+                        busy, wal_pages, checkpointed = res[0], res[1], res[2]
+                        log.info("Checkpointed WAL (TRUNCATE): busy=%d log=%d checkpointed=%d took=%.2fs %s",
+                                 busy, wal_pages, checkpointed, time.monotonic() - t0, readers)
+                        if busy:
+                            self._escalate_blocked_until = time.monotonic() + _ESCALATE_COOLDOWN_SEC
+                            log.warning("TRUNCATE timed out; not escalating again for %ds", _ESCALATE_COOLDOWN_SEC)
+                return checkpointed
         except Exception as exc:
             log.error("Checkpoint error: %s", exc)
             return 0
@@ -324,34 +400,43 @@ class SpotDatabase:
 
     def query_spots(self, bygrid: str = "", ofgrid: str = "",
                     bycall: str = "", ofcall: str = "",
-                    maxage: int = 900) -> list[sqlite3.Row]:
+                    maxage: int = 900) -> str | None:
         """
         Query spots by grid prefix, callsign, and maxage.
 
-        ofgrid  — sender grid prefix (s_grid LIKE 'XX00%')
-        bygrid  — receiver grid prefix (r_grid LIKE 'XX00%')
+        ofgrid  — sender grid prefix (4 or 6 chars)
+        bygrid  — receiver grid prefix (4 or 6 chars)
         ofcall  — sender callsign exact match (s_call = ?)
         bycall  — receiver callsign exact match (r_call = ?)
         maxage  — seconds back from now
 
-        Returns list of tuples: (t, s_grid, s_call, r_grid, r_call, mode, freq, snr)
+        Returns the HamClock CSV body, newest first, one line per spot:
+        t,s_grid,s_call[:10],r_grid,r_call[:10],mode,freq,snr ("" if none),
+        or None if the query failed (not the same as "no spots").
         """
         cutoff = int(time.time()) - maxage
 
         sql = """
-            SELECT t, s_grid, s_call, r_grid, r_call, mode, freq, snr
+            SELECT t || ',' || s_grid || ',' || substr(s_call,1,10) || ',' || r_grid || ','
+                   || substr(r_call,1,10) || ',' || mode || ',' || freq || ',' || snr AS line
             FROM spots
             WHERE t >= ?
         """
         params = [cutoff]
 
         if ofgrid:
-            sql += " AND s_grid LIKE ?"
-            params.append(ofgrid.upper() + "%")
+            sql += " AND substr(s_grid,1,4) = ?"
+            params.append(ofgrid[:4].upper())
+            if len(ofgrid) > 4:
+                sql += " AND s_grid LIKE ?"
+                params.append(ofgrid.upper() + "%")
 
         if bygrid:
-            sql += " AND r_grid LIKE ?"
-            params.append(bygrid.upper() + "%")
+            sql += " AND substr(r_grid,1,4) = ?"
+            params.append(bygrid[:4].upper())
+            if len(bygrid) > 4:
+                sql += " AND r_grid LIKE ?"
+                params.append(bygrid.upper() + "%")
 
         if ofcall:
             sql += " AND s_call = ?"
@@ -362,14 +447,21 @@ class SpotDatabase:
             params.append(bycall.upper())
 
         sql += " ORDER BY t DESC"
+        # SQLite builds the whole body and returns one row. Fetching and formatting per row in
+        # Python passes the GIL back and forth on every row, so concurrent big requests serialize
+        # (8 at once: 2.84s each vs 0.05s alone).
+        # shortcut: relies on group_concat seeing rows in the subquery's order (true in SQLite, not
+        # documented); if that ever breaks, use group_concat(line, char(10) ORDER BY t DESC), 3.44+, ~2x slower.
+        sql = f"SELECT group_concat(line, char(10)) FROM ({sql})"
 
+        label = f"spots bygrid={bygrid} ofgrid={ofgrid} bycall={bycall} ofcall={ofcall} maxage={maxage}"
         try:
-            with self._read_conn() as db:
-                cur = db.execute(sql, params)
-                return cur.fetchall()
+            with self._read_conn(label) as db:
+                body = db.execute(sql, params).fetchone()[0]
+                return body + "\n" if body else ""
         except Exception as exc:
             log.error("Query error: %s", exc)
-            return []
+            return None
 
     def incremental_vacuum(self, pages: int = 0) -> None:
         """Reclaim up to `pages` freed pages from the database file.
@@ -413,7 +505,7 @@ class SpotDatabase:
 
     def count(self) -> int:
         try:
-            with self._read_conn() as db:
+            with self._read_conn("status count") as db:
                 return db.execute("SELECT COUNT(*) FROM spots").fetchone()[0]
         except Exception:
             return 0
@@ -421,8 +513,8 @@ class SpotDatabase:
     def oldest_newest(self) -> tuple[int | None, int | None]:
         """Return (oldest_t, newest_t) for status reporting."""
         try:
-            with self._read_conn() as db:
-                row = db.execute("SELECT MIN(t), MAX(t) FROM spots").fetchone()
+            with self._read_conn("status min/max") as db:
+                row = db.execute("SELECT (SELECT MIN(t) FROM spots), (SELECT MAX(t) FROM spots)").fetchone()
                 return (row[0], row[1]) if row else (None, None)
         except Exception:
             return None, None

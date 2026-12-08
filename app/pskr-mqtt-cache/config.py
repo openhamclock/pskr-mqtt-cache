@@ -31,8 +31,9 @@ class MQTTConfig:
 @dataclass
 class DatabaseConfig:
     path: str = "/var/lib/pskr-mqtt-cache/spots.db"
-    max_age_hours: int = 7
-    prune_interval_minutes: int = 15
+    max_age_hours: int = 24
+    # Short, so each prune's deletes are a small WAL burst (a 10-min prune left ~65k frames).
+    prune_interval_minutes: int = 3
     cache_size_mb: int = 64
     # cache_size and mmap_size are PER SQLITE CONNECTION. Total reservation is
     # (read_pool_size + 1) * each. The old code opened an unbounded number of
@@ -46,7 +47,7 @@ class DatabaseConfig:
     # a worldwide-scoped cache. Only vacuum every Nth prune cycle instead —
     # the freelist just gets reused between vacuums, so this costs nothing
     # correctness-wise, only delays how quickly disk space is reclaimed.
-    vacuum_every_n_prunes: int = 4
+    vacuum_every_n_prunes: int = 20   # x 3 min = hourly
     # Checkpoint the WAL on this short, independent cadence (seconds) so
     # it never has 10-15 minutes to accumulate a large backlog between
     # prune cycles. See checkpointer.py.
