@@ -46,13 +46,27 @@ class WalTest(unittest.TestCase):
                                                read_pool_size=1))
             db.insert_batch([{"t": int(time.time()), "sl": "EM10", "rl": g, "sc": f"K{i}", "rc": "W1AW", "f": 1}
                              for i, g in enumerate(("FN20ab", "FN20cd", "FN21ab"))])
-            self.assertEqual(len(db.query_spots(bygrid="FN20")), 2)
-            self.assertEqual(len(db.query_spots(bygrid="fn20ab")), 1)
-            self.assertEqual(len(db.query_spots(ofgrid="EM10")), 3)
+            self.assertEqual(db.query_spots(bygrid="FN20").count("\n"), 2)
+            self.assertEqual(db.query_spots(bygrid="fn20ab").count("\n"), 1)
+            self.assertEqual(db.query_spots(ofgrid="EM10").count("\n"), 3)
+            self.assertEqual(db.query_spots(ofgrid="AA00"), "")
             plan = " ".join(r[3] for r in db._write_db.execute(
                 "EXPLAIN QUERY PLAN SELECT t FROM spots WHERE t >= 0 AND substr(r_grid,1,4) = 'FN20' ORDER BY t DESC"))
             self.assertIn("idx_r_grid4_t", plan)
             self.assertNotIn("TEMP B-TREE", plan)   # index order serves ORDER BY t DESC
+
+    def test_spots_csv_format_and_newest_first(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = database.SpotDatabase(replace(DatabaseConfig(), path=os.path.join(d, "s.db"),
+                                               read_pool_size=1))
+            now = int(time.time())
+            db.insert_batch([
+                {"t": now - 60, "sl": "EM10", "rl": "FN20", "sc": "K1ABC", "rc": "W1AW", "md": "FT8", "f": 14074000, "rp": -12},
+                {"t": now, "sl": "EM10", "rl": "FN20", "sc": "VERYLONGCALL1", "rc": "W1AW/QRP/MM", "md": "FT4", "f": 7047500, "rp": 3},
+            ])
+            self.assertEqual(db.query_spots(ofgrid="EM10"),
+                             f"{now},EM10,VERYLONGCA,FN20,W1AW/QRP/M,FT4,7047500,3\n"
+                             f"{now - 60},EM10,K1ABC,FN20,W1AW,FT8,14074000,-12\n")
 
     def test_legacy_db_without_grid4_index_is_recreated(self):
         import sqlite3

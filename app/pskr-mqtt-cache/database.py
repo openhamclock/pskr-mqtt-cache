@@ -400,7 +400,7 @@ class SpotDatabase:
 
     def query_spots(self, bygrid: str = "", ofgrid: str = "",
                     bycall: str = "", ofcall: str = "",
-                    maxage: int = 900) -> list[sqlite3.Row]:
+                    maxage: int = 900) -> str | None:
         """
         Query spots by grid prefix, callsign, and maxage.
 
@@ -410,13 +410,15 @@ class SpotDatabase:
         bycall  — receiver callsign exact match (r_call = ?)
         maxage  — seconds back from now
 
-        Returns list of tuples: (t, s_grid, s_call, r_grid, r_call, mode, freq, snr),
+        Returns the HamClock CSV body, newest first, one line per spot:
+        t,s_grid,s_call[:10],r_grid,r_call[:10],mode,freq,snr ("" if none),
         or None if the query failed (not the same as "no spots").
         """
         cutoff = int(time.time()) - maxage
 
         sql = """
-            SELECT t, s_grid, s_call, r_grid, r_call, mode, freq, snr
+            SELECT t || ',' || s_grid || ',' || substr(s_call,1,10) || ',' || r_grid || ','
+                   || substr(r_call,1,10) || ',' || mode || ',' || freq || ',' || snr AS line
             FROM spots
             WHERE t >= ?
         """
@@ -445,12 +447,18 @@ class SpotDatabase:
             params.append(bycall.upper())
 
         sql += " ORDER BY t DESC"
+        # SQLite builds the whole body and returns one row. Fetching and formatting per row in
+        # Python passes the GIL back and forth on every row, so concurrent big requests serialize
+        # (8 at once: 2.84s each vs 0.05s alone).
+        # shortcut: relies on group_concat seeing rows in the subquery's order (true in SQLite, not
+        # documented); if that ever breaks, use group_concat(line, char(10) ORDER BY t DESC), 3.44+, ~2x slower.
+        sql = f"SELECT group_concat(line, char(10)) FROM ({sql})"
 
         label = f"spots bygrid={bygrid} ofgrid={ofgrid} bycall={bycall} ofcall={ofcall} maxage={maxage}"
         try:
             with self._read_conn(label) as db:
-                cur = db.execute(sql, params)
-                return cur.fetchall()
+                body = db.execute(sql, params).fetchone()[0]
+                return body + "\n" if body else ""
         except Exception as exc:
             log.error("Query error: %s", exc)
             return None

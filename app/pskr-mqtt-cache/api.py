@@ -144,30 +144,21 @@ def _format_spots(
     ttl: int,
     max_entries: int,
 ) -> str:
-    """Query SQLite and format HamClock CSV body, falling back to stale cache on DB error."""
+    """Query the HamClock CSV body from SQLite, falling back to stale cache on DB error."""
     # Mapping: based on fetchPSKReporter.pl, 'by' is sender, 'of' is receiver.
-    rows = db.query_spots(
+    body = db.query_spots(
         bygrid=bygrid,
         ofgrid=ofgrid,
         bycall=bycall,
         ofcall=ofcall,
         maxage=maxage,
     )
-    if rows is None:
+    if body is None:
         # An empty 200 here would be cached and tell every HamClock "no spots" for the whole TTL.
         stale = _spots_cache_get(cache_key, _STALE_MAX_SEC)
         if stale is not None:
             return stale
         raise HTTPException(status_code=503, detail="Spot database busy")
-
-    # Optimization: Use positional indexing instead of column names.
-    # sqlite3.Row access by name is slow in tight loops.
-    # Order: t[0], s_grid[1], s_call[2], r_grid[3], r_call[4], mode[5], freq[6], snr[7]
-    lines = [
-        f"{r[0]},{r[1]},{r[2][:10]},{r[3]},{r[4][:10]},{r[5]},{r[6]},{r[7]}"
-        for r in rows
-    ]
-    body = "\n".join(lines) + "\n" if lines else ""
 
     if ttl > 0:
         _spots_cache_put(cache_key, body, max_entries)
