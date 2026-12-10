@@ -127,7 +127,7 @@ def valid_grid(g: str) -> bool:
     return bool(GRID_RE.match(g))
 
 
-CALL_RE = re.compile(r'^[A-Z0-9/]{3,15}$')
+CALL_RE = re.compile(r'^[A-Z0-9/-]{3,15}$')
 
 def valid_call(c: str) -> bool:
     return bool(CALL_RE.match(c))
