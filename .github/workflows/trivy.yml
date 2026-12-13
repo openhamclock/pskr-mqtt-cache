@@ -1,0 +1,30 @@
+name: Container Image Scan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 8 * * 1'   # weekly: a fresh build picks up new Debian/PyPI CVEs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  trivy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build image
+        run: docker build --pull -f docker/Dockerfile -t pskr-mqtt-cache:scan .
+
+      - name: Scan image with Trivy
+        # Pinned to a commit, not a tag: trivy-action's tags were hijacked in March 2026.
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: pskr-mqtt-cache:scan
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true   # fail only when a fix exists; Debian has many unfixed CVEs
+          exit-code: '1'
