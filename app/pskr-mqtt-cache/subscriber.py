@@ -16,12 +16,12 @@ committing every spot individually.
 Runs in its own thread. Reconnects automatically on disconnect.
 """
 
-import orjson
 import time
 import logging
 import threading
 
 import uuid
+import jiter
 import paho.mqtt.client as mqtt
 
 from .config import MQTTConfig
@@ -78,9 +78,15 @@ class SpotSubscriber:
 
     def _on_message(self, client, userdata, msg):
         try:
-            spot = orjson.loads(msg.payload)
-        except (orjson.JSONDecodeError, UnicodeDecodeError) as exc:
+            spot = jiter.from_json(msg.payload)
+        except ValueError as exc:  # jiter raises ValueError for bad JSON and bad UTF-8
             log.debug("Bad payload: %s", exc)
+            return
+
+        # A valid-JSON payload that isn't an object (e.g. "[]") would raise
+        # on spot.get() below and make loop_forever() drop the connection.
+        if not isinstance(spot, dict):
+            log.debug("Bad payload: not a JSON object")
             return
 
         self.spots_received += 1
