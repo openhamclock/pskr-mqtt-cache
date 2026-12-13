@@ -32,7 +32,7 @@ RUN apt update && \
     apt install -y --no-install-recommends $(grep -v '^#' package-list-support.txt) && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* && \
-    pip install --no-cache-dir --prefix=/install -r requirements.txt
+    pip install --no-cache-dir --root-user-action=ignore --prefix=/install -r requirements.txt
 
 # ── Stage 2: Runtime ──────────────────────────────────────────────────────────
 FROM debian:13-slim AS runtime
