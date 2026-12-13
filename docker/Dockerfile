@@ -45,6 +45,7 @@ COPY docker/package-list.txt ./
 
 # Keep image up to date with latest Debian security patches at build time
 RUN apt update && \
+    apt upgrade -y && \
     apt install -y --no-install-recommends $(grep -v '^#' package-list.txt) && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
