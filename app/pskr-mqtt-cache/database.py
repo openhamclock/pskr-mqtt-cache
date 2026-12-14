@@ -166,7 +166,7 @@ class SpotDatabase:
             self._read_pool.put(db)
             waited, held = t_start - t_wait, time.monotonic() - t_start
             # At most one line per 10s: a snowball can produce hundreds of slow reads a minute.
-            if (waited > 1.0 or held > 2.0) and t_start - self._last_slow_log > 10:
+            if (waited > 1.0 or held > 1.5) and t_start - self._last_slow_log > 10:
                 self._last_slow_log = t_start
                 log.warning("Slow read (%s): waited %.2fs for a pool connection, held it %.2fs",
                             label, waited, held)
