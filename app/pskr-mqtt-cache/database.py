@@ -454,7 +454,8 @@ class SpotDatabase:
         # documented); if that ever breaks, use group_concat(line, char(10) ORDER BY t DESC), 3.44+, ~2x slower.
         sql = f"SELECT group_concat(line, char(10)) FROM ({sql})"
 
-        label = f"spots bygrid={bygrid} ofgrid={ofgrid} bycall={bycall} ofcall={ofcall} maxage={maxage}"
+        fields = [k for k, v in (("bygrid", bygrid), ("ofgrid", ofgrid), ("bycall", bycall), ("ofcall", ofcall)) if v]
+        label = f"spots fields={','.join(fields)} maxage={maxage}"
         try:
             with self._read_conn(label) as db:
                 body = db.execute(sql, params).fetchone()[0]
