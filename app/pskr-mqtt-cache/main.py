@@ -110,12 +110,19 @@ def main():
     # process first — do that before reaching for workers > 1.
     log.info("Starting API on %s:%d", cfg.api.host, cfg.api.port)
 
-    class _Suppress200Filter(logging.Filter):
+    class _AccessLogFilter(logging.Filter):
         def filter(self, record: logging.LogRecord) -> bool:
             args = record.args
-            return not (isinstance(args, tuple) and len(args) >= 5 and args[4] == 200)
+            if isinstance(args, tuple) and len(args) >= 5:
+                if args[4] == 200:
+                    return False
+                # Strip query string so non-200 logs never retain callsigns or grids.
+                path = args[2]
+                if isinstance(path, str) and "?" in path:
+                    record.args = args[:2] + (path.split("?", 1)[0],) + args[3:]
+            return True
 
-    logging.getLogger("uvicorn.access").addFilter(_Suppress200Filter())
+    logging.getLogger("uvicorn.access").addFilter(_AccessLogFilter())
 
     uvicorn.run(
         api.app,
